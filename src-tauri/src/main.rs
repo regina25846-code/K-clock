@@ -5,14 +5,23 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     Emitter, Manager,
 };
+#[cfg(any(windows, test))]
+mod autostart_state;
 mod window_math;
 
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_updater::UpdaterExt;
 
+// ⚠ 화면(JS)은 onTop 으로 넘겨야 한다 — 타우리가 인자 이름을 카멜로 바꿔 찾고, on_top 으로 오면
+// 이 함수까지 오지도 않고 오류로 끝난다(1.4.5 까지 핀을 꺼도 창이 안 풀리던 원인, 1.4.6-1 에서 고침).
 #[tauri::command]
 fn set_always_on_top(window: tauri::Window, on_top: bool) {
     let _ = window.set_always_on_top(on_top);
+    // tao 는 기억해 둔 상태와 같으면 아무것도 안 한다. 실제 창이 그 기억과 어긋나 있어도 누른 대로 되게 한 번 더 직접 건다.
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        put_topmost(hwnd, on_top);
+    }
 }
 
 // 2026-08-02: tao(Tauri의 Windows 백엔드)의 set_always_on_top는 내부에 저장된 상태값과
@@ -25,21 +34,26 @@ fn set_always_on_top(window: tauri::Window, on_top: bool) {
 // 직접 호출 — 이미 맨 위에 있어도 이 호출 자체는 화면 변화가 없어서 깜빡임 없이
 // 매번 진짜로 재적용됨.
 #[cfg(windows)]
-fn force_topmost(hwnd: windows::Win32::Foundation::HWND) {
+fn put_topmost(hwnd: windows::Win32::Foundation::HWND, on: bool) {
     use windows::Win32::UI::WindowsAndMessaging::{
-        SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     };
+    let after = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
     unsafe {
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        let _ = SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 }
 
 #[tauri::command]
 fn refresh_always_on_top(window: tauri::Window) {
+    // 핀을 끈 뒤에 늦게 도착한 «다시 걸기»가 창을 도로 올리지 않게 한다(tao 가 기억하는 핀 상태를 본다).
+    if !window.is_always_on_top().unwrap_or(true) {
+        return;
+    }
     #[cfg(windows)]
     {
         if let Ok(hwnd) = window.hwnd() {
-            force_topmost(hwnd);
+            put_topmost(hwnd, true);
             return;
         }
     }
@@ -473,9 +487,17 @@ fn set_autostart(app: tauri::AppHandle, enabled: bool) {
     if enabled { let _ = mgr.enable(); } else { let _ = mgr.disable(); }
 }
 
+// "on" 켜짐 / "blocked" 사용자가 작업 관리자에서 끔 / "none" 등록이 없음. 못 읽으면 오류(화면은 아무것도 안 바꾼다).
 #[tauri::command]
-fn get_autostart(app: tauri::AppHandle) -> bool {
-    app.autolaunch().is_enabled().unwrap_or(false)
+fn get_autostart_state(app: tauri::AppHandle) -> Result<&'static str, String> {
+    #[cfg(windows)]
+    {
+        autostart_state::read(&app.package_info().name)
+    }
+    #[cfg(not(windows))]
+    {
+        app.autolaunch().is_enabled().map(|on| if on { "on" } else { "none" }).map_err(|e| e.to_string())
+    }
 }
 
 #[tauri::command]
@@ -656,7 +678,7 @@ fn main() {
             set_window_pos,
             start_dragging,
             set_autostart,
-            get_autostart,
+            get_autostart_state,
             open_about,
             close_about,
             set_brightness,

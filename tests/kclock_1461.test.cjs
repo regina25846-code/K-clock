@@ -1,8 +1,10 @@
 // K-Clock 1.4.6-1 시험 (PND-0498 PND-0490)
 // ① 본체가 답을 안 줘도 «항상 위 다시 걸기»·«밝기 알리기» 부탁이 끝없이 밀리지 않고, 풀리면 곧 0.5초 간격으로 돌아온다.
-// ② «시작 시 실행»은 새로 설치한 사람만 처음 한 번 켜 주고, 그 뒤엔 사용자가 끈 것을 지킨다. 스위치는 실제 상태 그대로.
+// ② «시작 시 실행»은 사용자가 고른 뜻을 따로 적어 두고 윈도우의 실제 상태와 맞춘다 — 등록이 지워졌으면 되살리고, 끈 것은 지킨다.
+// ③ 핀을 끄면 창이 실제로 풀린다. 화면이 넘기는 인자 이름이 본체와 전부 맞는다.
 // 실행: node tests/kclock_1461.test.cjs [dist 폴더]   (폴더를 주면 그 판으로 — 앞 판을 주면 ①②가 떨어져야 재현이다)
 // 본체는 가짜(window.__TAURI__), 시간은 playwright 가짜 시계 — 소리·바깥 접속 없음.
+const fs = require('fs');
 const path = require('path');
 const { chromium } = require(process.env.PLAYWRIGHT_PATH || '/Users/openclaw-mini/.openclaw/workspace/node_modules/playwright');
 const DIST = path.resolve(process.argv[2] || path.join(__dirname, '..', 'dist'));
@@ -14,9 +16,16 @@ function ok(cond, name, extra) {
   console.log((cond ? 'PASS ' : 'FAIL ') + name + (extra !== undefined ? ' — ' + extra : ''));
 }
 
-// 가짜 본체. FAKE.how(cmd, 순번) 이 'ok' | 'fail' | 'hold' | 'lose' | 숫자(ms 늦게) 를 정한다.
+// 본체 명령과 화면이 넘겨야 하는 인자 이름(그 판의 main.rs 에서 읽음). 타우리 2 는 on_top → onTop 처럼 카멜로 바꿔 찾는다.
+const KEYS = {};
+for (const m of fs.readFileSync(path.join(DIST, '..', 'src-tauri', 'src', 'main.rs'), 'utf8').matchAll(/#\[tauri::command\]\s*(?:async\s+)?fn (\w+)\(([^)]*)\)/g)) {
+  KEYS[m[1]] = m[2].split(',').map((a) => a.trim()).filter((a) => a && !/:\s*tauri::/.test(a))
+    .map((a) => a.split(':')[0].trim().replace(/_(\w)/g, (_, c) => c.toUpperCase()));
+}
+
+// 가짜 본체. 진짜처럼 인자 이름이 틀리면 오류로 답한다. FAKE.how(cmd, 순번) 이 'ok' | 'fail' | 'hold' | 'lose' | 숫자(ms 늦게) 를 정한다.
 function fakeBackend(init) {
-  const F = window.FAKE = { calls: [], n: {}, held: [], open: {}, os: { auto: init.auto }, mode: init.mode || {}, setWorks: true };
+  const F = window.FAKE = { calls: [], n: {}, held: [], open: {}, os: { auto: init.auto || 'on', top: true }, mode: init.mode || {}, setWorks: true };
   F.how = (cmd) => { const m = F.mode[cmd] !== undefined ? F.mode[cmd] : F.mode['*']; return m === undefined ? 'ok' : m; };
   F.pending = (cmd) => F.open[cmd] || 0;
   F.count = (cmd) => F.n[cmd] || 0;
@@ -28,8 +37,11 @@ function fakeBackend(init) {
       const run = (bad) => {
         F.open[cmd]--;
         if (bad) return rej('fake failure');
-        if (cmd === 'set_autostart') { if (F.setWorks) F.os.auto = args.enabled; return res(null); }
-        res(cmd === 'get_autostart' ? F.os.auto : cmd === 'sample_backdrop_luma' ? [30, 100, 100] : cmd === 'get_app_version' ? '1.4.6-1' : cmd === 'list_system_sounds' ? [] : null);
+        for (const k of init.keys[cmd] || []) if (!args || args[k] === undefined) return rej(`command ${cmd} missing required key ${k}`);
+        // 켜기는 작업 관리자의 끈 표시까지 풀고, 끄기는 등록값만 지운다(자동 시작 플러그인과 같음)
+        if (cmd === 'set_autostart') { if (F.setWorks) F.os.auto = args.enabled ? 'on' : F.os.auto === 'blocked' ? 'blocked' : 'none'; return res(null); }
+        if (cmd === 'set_always_on_top') F.os.top = args.onTop;
+        res(cmd === 'get_autostart_state' ? F.os.auto : cmd === 'get_autostart' ? F.os.auto === 'on' : cmd === 'sample_backdrop_luma' ? [30, 100, 100] : cmd === 'get_app_version' ? '1.4.6-1' : cmd === 'list_system_sounds' ? [] : null);
       };
       let h = F.how(cmd);
       if (h === 'lose1') { F.mode[cmd] = 'ok'; h = 'lose'; }
@@ -51,7 +63,7 @@ function fakeBackend(init) {
     const pg = await cx.newPage();
     const errs = []; pg.on('pageerror', (e) => errs.push(String(e && e.message || e)));
     await pg.clock.install({ time: new Date('2026-12-24T10:00:00') });
-    await pg.addInitScript(fakeBackend, init || { auto: true });
+    await pg.addInitScript(fakeBackend, { keys: KEYS, ...init });
     await pg.goto(URL0);
     await pg.clock.runFor(3000);
     return { cx, pg, errs };
@@ -174,6 +186,8 @@ function fakeBackend(init) {
   }
 
   // ── ② 시작 시 실행 ── (저장소가 남는 같은 사용자로 껐다 켠다)
+  // auto = 윈도우 상태: 'on' 켜짐 / 'blocked' 작업 관리자에서 끔 / 'none' 등록 없음
+  const WISH = 'kclock.autostart.v1';
   async function user(auto, seed) {
     const cx = await br.newContext();
     if (seed) await cx.addInitScript((s) => { if (!localStorage.getItem('__seeded')) { for (const k in s) localStorage.setItem(k, s[k]); localStorage.setItem('__seeded', '1'); } }, seed);
@@ -181,52 +195,111 @@ function fakeBackend(init) {
     const u = { cx, os: auto };
     u.start = async (mode, setWorks) => {
       const pg = await cx.newPage();
-      await pg.addInitScript(fakeBackend, { auto: u.os, mode });
+      await pg.addInitScript(fakeBackend, { keys: KEYS, auto: u.os, mode });
       if (setWorks === false) await pg.addInitScript(() => { FAKE.setWorks = false; });
       await pg.goto(URL0); await pg.waitForTimeout(500);
-      u.read = async () => { u.os = await pg.evaluate(() => FAKE.os.auto); return { os: u.os, sw: await pg.evaluate(() => !document.getElementById('tog-auto').classList.contains('off')) }; };
+      u.read = async () => { u.os = await pg.evaluate(() => FAKE.os.auto); return { os: u.os, ...await pg.evaluate((k) => ({ sw: !document.getElementById('tog-auto').classList.contains('off'), wish: localStorage.getItem(k), sets: FAKE.count('set_autostart') }), WISH) }; };
       u.pg = pg; return u.read();
     };
     u.quit = async () => { await u.read(); await u.pg.close(); };
     u.click = async () => { await u.pg.evaluate(() => toggleAutostart()); await u.pg.waitForTimeout(100); return u.read(); };
     return u;
   }
-  const S = (r) => `윈도우 ${r.os ? '켜짐' : '꺼짐'}·스위치 ${r.sw ? '켜짐' : '꺼짐'}`;
-  {
-    const u = await user(false);
-    let r = await u.start(); ok(r.os && r.sw, '새로 설치: 처음 한 번 켜 줌', S(r));
-    r = await u.click(); ok(!r.os && !r.sw, '스위치로 끔', S(r));
-    await u.quit(); r = await u.start(); ok(!r.os && !r.sw, '껐다 켜도 꺼진 채', S(r));
-    await u.quit(); r = await u.start(); ok(!r.os && !r.sw, '한 번 더 켜도 꺼진 채', S(r));
-    r = await u.click(); ok(r.os && r.sw, '다시 켬', S(r));
-    await u.quit(); r = await u.start(); ok(r.os && r.sw, '켠 것도 그대로', S(r));
+  const S = (r) => `윈도우 ${r.os}·스위치 ${r.sw ? '켜짐' : '꺼짐'}·뜻 ${r.wish}·등록 부탁 ${r.sets}번`;
+  const is = (r, os, wish) => r.os === os && r.sw === (os === 'on') && r.wish === wish;
+  { // 한 사람이 쭉 쓰는 흐름
+    const u = await user('none');
+    let r = await u.start(); ok(is(r, 'on', 'on') && r.sets === 1, '새로 설치: 처음 한 번 켜 줌', S(r));
+    r = await u.click(); ok(is(r, 'none', 'off'), '스위치로 끔', S(r));
+    await u.quit(); r = await u.start(); ok(is(r, 'none', 'off'), '껐다 켜도 꺼진 채', S(r));
+    await u.quit(); r = await u.start(); ok(is(r, 'none', 'off'), '한 번 더 켜도 꺼진 채', S(r));
+    r = await u.click(); ok(is(r, 'on', 'on'), '다시 켬', S(r));
+    await u.quit(); r = await u.start(); ok(is(r, 'on', 'on') && r.sets === 0, '켠 것도 그대로', S(r));
+    // 설치 파일로 덮어 깔기 = 등록값만 지워짐
+    await u.quit(); u.os = 'none'; r = await u.start(); ok(is(r, 'on', 'on'), '덮어 깐 뒤(등록 지워짐): 켜 둔 사람은 되살아남', S(r));
     // 작업 관리자에서 끔 → 설정 창을 열면 실제 상태로, 다시 켜도 꺼진 채
-    await u.pg.evaluate(() => { FAKE.os.auto = false; openPanel('settings'); }); await u.pg.waitForTimeout(100);
-    r = await u.read(); ok(!r.os && !r.sw, '윈도우에서 끈 뒤 설정을 열면 스위치도 꺼짐', S(r));
-    await u.quit(); r = await u.start(); ok(!r.os && !r.sw, '윈도우에서 끈 것도 지킴', S(r));
+    await u.pg.evaluate(() => { FAKE.os.auto = 'blocked'; openPanel('settings'); }); await u.pg.waitForTimeout(100);
+    r = await u.read(); ok(r.os === 'blocked' && !r.sw, '작업 관리자에서 끈 뒤 설정을 열면 스위치도 꺼짐', S(r));
+    await u.quit(); r = await u.start(); ok(r.os === 'blocked' && !r.sw && r.sets === 0, '작업 관리자에서 끈 것도 지킴', S(r));
+    r = await u.click(); ok(is(r, 'on', 'on'), '그 뒤 앱 스위치로 켜면 켜짐', S(r));
+    r = await u.click(); await u.quit(); u.os = 'none'; r = await u.start(); ok(is(r, 'none', 'off') && r.sets === 0, '끈 사람은 덮어 깔아도 꺼진 채', S(r));
     await u.cx.close();
   }
-  for (const [name, seed] of [['알람만 저장한 사람', { alarms: '[]' }], ['1.4.5 를 켜 보기만 한 사람', { panelColor: 'auto', clockAutoColor: '1', 'kclock.autoDefaults.v1': '1' }]]) {
-    let u = await user(false, seed);
-    let r = await u.start(); ok(!r.os && !r.sw, `쓰던 사람(${name}) 꺼져 있음 → 지킴`, S(r));
-    await u.quit(); r = await u.start(); ok(!r.os && !r.sw, `쓰던 사람(${name}) 두 번째도`, S(r)); await u.cx.close();
-    u = await user(true, seed);
-    r = await u.start(); ok(r.os && r.sw, `쓰던 사람(${name}) 켜져 있음 → 그대로`, S(r)); await u.cx.close();
+  // 뜻 × 윈도우 상태 전부. [끝 상태, 끝 뜻, 등록 부탁 횟수] — 두 번째 시작에도 같아야 한다
+  const same = (w) => ({ on: ['on', w, 0], blocked: ['blocked', w, 0] });
+  const TABLE = {
+    '없음(예전 판에서 옴)': [null, { on: ['on', 'on', 0], blocked: ['blocked', 'off', 0], none: ['on', 'on', 1] }],
+    '켬': ['on', { ...same('on'), none: ['on', 'on', 1] }],
+    '끔': ['off', { ...same('off'), none: ['none', 'off', 0] }],
+  };
+  for (const [name, [wish, row]] of Object.entries(TABLE)) {
+    const seed = { alarms: '[]', ...(wish ? { [WISH]: wish } : {}) };
+    for (const [os, [os2, wish2, sets]] of Object.entries(row)) {
+      const u = await user(os, seed);
+      let r = await u.start(); ok(is(r, os2, wish2) && r.sets === sets, `뜻 ${name} × 윈도우 ${os}`, S(r));
+      await u.quit(); r = await u.start(); ok(is(r, os2, wish2) && r.sets === 0, `  └ 두 번째 시작`, S(r));
+      await u.cx.close();
+    }
+    for (const [how, label] of [['fail', '읽기 실패'], ['lose', '답이 안 옴']]) for (const os of ['on', 'none']) {
+      const u = await user(os, seed);
+      const r = await u.start({ get_autostart_state: how, get_autostart: how });
+      ok(r.os === os && r.wish === wish && r.sets === 0, `뜻 ${name} × 윈도우 ${os} × ${label}: 아무것도 안 바꿈`, S(r));
+      await u.cx.close();
+    }
   }
   { // 처음 켤 때 본체가 답을 못 하면, 다음에 켤 때 «처음 한 번»을 마저 한다
-    const u = await user(false);
-    await u.start({ get_autostart: 'lose' }); await u.quit();
-    const r = await u.start(); ok(r.os && r.sw, '새 설치 첫 시작이 막혔으면 다음 시작에 한 번 켜 줌', S(r)); await u.cx.close();
+    const u = await user('none');
+    await u.start({ get_autostart_state: 'lose', get_autostart: 'lose' }); await u.quit();
+    let r = await u.start({ set_autostart: 'lose' }); ok(r.os === 'none' && r.wish === null, '켜 달라는 부탁에 답이 없으면 뜻을 안 적음', S(r)); await u.quit();
+    r = await u.start(); ok(is(r, 'on', 'on'), '새 설치 첫 시작이 막혔으면 다음 시작에 한 번 켜 줌', S(r)); await u.cx.close();
   }
   { // 등록이 안 먹히면 스위치도 꺼진 채(실제 상태)
-    const u = await user(false);
-    const r = await u.start(undefined, false); ok(!r.os && !r.sw, '등록 실패: 스위치가 켜진 척하지 않음', S(r)); await u.cx.close();
+    const u = await user('none');
+    const r = await u.start(undefined, false); ok(r.os === 'none' && !r.sw && r.wish === null, '등록 실패: 스위치가 켜진 척하지 않음', S(r)); await u.cx.close();
+  }
+  { // 켜질 때 읽는 중(1.5초)에 사용자가 켰다 끔 → 늦게 온 답이 되살리지 않는다
+    const u = await user('none', { [WISH]: 'on' });
+    await u.start({ get_autostart_state: 1500 });
+    await u.pg.evaluate(() => { toggleAutostart(); toggleAutostart(); }); await u.pg.waitForTimeout(3500);
+    const r = await u.read(); ok(is(r, 'none', 'off'), '시작할 때 읽는 사이 사용자가 끄면 그 뜻이 이김', S(r)); await u.cx.close();
   }
   { // 빠르게 여러 번
-    const u = await user(true, { alarms: '[]' });
-    await u.start({ get_autostart: 30, set_autostart: 20 });
+    const u = await user('on', { alarms: '[]' });
+    await u.start({ get_autostart_state: 30, set_autostart: 20 });
     await u.pg.evaluate(() => { toggleAutostart(); toggleAutostart(); toggleAutostart(); }); await u.pg.waitForTimeout(400);
-    const r = await u.read(); ok(!r.os && !r.sw, '빠르게 세 번 누름: 스위치 = 실제(꺼짐)', S(r)); await u.cx.close();
+    const r = await u.read(); ok(is(r, 'none', 'off'), '빠르게 세 번 누름: 스위치 = 실제(꺼짐)', S(r)); await u.cx.close();
+  }
+
+  // ── ③ 핀(항상 위) ──
+  {
+    const { cx, pg } = await open();
+    const st = () => pg.evaluate(() => ({ top: FAKE.os.top, sw: !document.getElementById('tog-pin').classList.contains('off') }));
+    const click = async () => { await pg.evaluate(() => toggleAlwaysOnTop()); await pg.clock.runFor(1500); return st(); };
+    const T = (r) => `창 ${r.top ? '항상 위' : '풀림'}·스위치 ${r.sw ? '켜짐' : '꺼짐'}`;
+    let r = await click(); ok(!r.top && !r.sw, '핀 끔: 창이 실제로 풀림', T(r));
+    r = await click(); ok(r.top && r.sw, '핀 켬: 다시 항상 위', T(r));
+    r = await click(); ok(!r.top && !r.sw, '핀 다시 끔', T(r));
+    await click();
+    // 본체가 답을 못 하는 동안 끔 → 풀리면 풀림
+    await setMode(pg, { '*': 'hold' }); await pg.clock.runFor(10000); await click();
+    await pg.evaluate(() => FAKE.release()); await pg.clock.runFor(3000);
+    r = await st(); ok(!r.top && !r.sw, '막힌 동안 핀을 끄면 풀린 뒤 창도 풀림', T(r));
+    await pg.reload(); await pg.clock.runFor(3000);
+    r = await st(); console.log(`참고 핀을 끈 채 껐다 켠 뒤: 스위치 ${r.sw ? '켜짐' : '꺼짐'} (핀 상태는 어느 판도 저장하지 않고, 창은 늘 항상 위로 만들어진다)`);
+    await cx.close();
+  }
+  { // 화면의 모든 본체 호출 × 본체 인자 이름
+    const names = (s) => (s || '').split(',').map((a) => a.split(':')[0].trim()).filter(Boolean).sort().join(',');
+    for (const f of ['index.html', 'about.html']) {
+      const src = fs.readFileSync(path.join(DIST, f), 'utf8');
+      const calls = [...src.matchAll(/invoke\(\s*'(\w+)'\s*(?:,\s*\{([^}]*)\})?/g)].map((m) => [m[1], m[2], m.index]);
+      for (const g of src.matchAll(/(\w+)=makeGate\('(\w+)'/g)) for (const m of src.matchAll(new RegExp(g[1] + '\\.send\\((?:\\{([^}]*)\\})?\\)', 'g'))) calls.push([g[2], m[1], m.index]);
+      ok(calls.length > 0, `${f}: 본체 호출 자리`, calls.length);
+      for (const [cmd, args, at] of calls) {
+        const want = KEYS[cmd] && [...KEYS[cmd]].sort().join(','), line = src.slice(0, at).split('\n').length;
+        ok(want === names(args), `이름 ${f}:${line} ${cmd}`, `화면 «${names(args)}» / 본체 «${want}»`);
+      }
+    }
   }
 
   await br.close();

@@ -455,7 +455,58 @@ body.color-fade-fast .panel :is(.alarm-toggle, .toggle)::before { transition:bor
 </div>
 
 <script>
-const invoke = window.__TAURI__ ? window.__TAURI__.core.invoke : async () => {};
+const rawInvoke = window.__TAURI__ ? window.__TAURI__.core.invoke : async () => {};
+// ── 문지기(1.4.6-1, PND-0498) — 되풀이해서 부르는 본체 호출은 이걸로만 부른다 ──
+// 답 못 받은 호출 하나는 웹뷰 세 프로세스에 합쳐 약 80KB 를 붙잡는다. 예전엔 답이 왔는지 안 보고 0.5초마다 불러서,
+// 본체가 답을 못 하는 동안 끝없이 쌓였다(하루에 GB 단위). 규칙:
+//  ① 앞 호출의 답(성공이든 실패든)이 와야 다음을 부른다.
+//  ② 답이 없으면 2초·4초·8초… 두 배씩 늦춰 다시 불러 본다(답 하나가 유실돼도 영영 멈추지 않게).
+//  ③ 답 없는 것이 GATE_MAX 개면 더 부르지 않는다 — 아무리 오래 막혀도 그대로.
+//  ④ 어떤 호출이든 답이 오면 바로 원래 간격으로 돌아온다. 이 호출들의 답만 사라진 경우엔, 나중에 부른 다른 호출이
+//     답을 받는 것을 보고 «본체는 살아 있다»로 알고 다시 부른다(이 길도 두 배씩 늦춰서 쌓이지 않게).
+const GATE_WAIT_MS=2000, GATE_MAX=16, GATE_SLOWEST_MS=3600000;
+const gates=[];
+function makeGate(cmd, onFree){
+  let open=[], seq=0, sentAt=0, nextAt=0, gap=GATE_WAIT_MS, lifeAt=-Infinity, lifeGap=GATE_WAIT_MS;
+  const g={
+    // 불렀으면 true, 앞 답을 기다리느라 안 불렀으면 false
+    send(args){
+      const now=performance.now();
+      if(open.length){
+        if(open.length>=GATE_MAX || now<nextAt) return false;
+        gap=Math.min(gap*2, GATE_SLOWEST_MS);
+      }
+      const id=++seq;
+      open.push(id); sentAt=now; nextAt=now+gap;
+      const answered=()=>{
+        open=open.filter(x=>x>id);   // 먼저 부른 것들은 이미 답이 왔거나 유실된 것
+        gap=lifeGap=GATE_WAIT_MS; nextAt=performance.now()+gap;
+        if(!open.length && onFree) onFree();
+      };
+      try{ Promise.resolve(rawInvoke(cmd,args)).then(answered,answered); }catch(e){ answered(); }
+      return true;
+    },
+    // 다른 호출(at 에 부른 것)의 답이 왔다
+    alive(at){
+      const now=performance.now();
+      if(!open.length || at<=sentAt || now-sentAt<GATE_WAIT_MS || now-lifeAt<lifeGap) return;
+      open=[]; lifeAt=now; lifeGap=Math.min(lifeGap*2, GATE_SLOWEST_MS);
+      if(onFree) onFree();
+    }
+  };
+  gates.push(g);
+  return g;
+}
+const invoke = (cmd,args) => {
+  const at=performance.now(), p=rawInvoke(cmd,args), seen=()=>gates.forEach(g=>g.alive(at));
+  Promise.resolve(p).then(seen,seen);
+  return p;
+};
+const pinGate=makeGate('refresh_always_on_top');
+// 밝기 알리기 — 막대를 끄는 동안 연달아 불린다. 기다리는 동안엔 마지막 값만 들고 있다가 보낸다.
+let brightWant=null;
+const brightGate=makeGate('set_brightness', ()=>sendBrightness());
+function sendBrightness(){ if(brightWant!==null && brightGate.send({value:brightWant})) brightWant=null; }
 // 앱 버전은 빌드 버전(Cargo.toml / tauri.conf.json)에서 받아온다 — 여기에 값을 적지 말 것.
 // 하드코딩해두면 릴리스마다 같이 올리는 걸 빠뜨려서 업데이트 안내가 조용히 안 뜬다
 // (2026-09-03 실사고: 앱은 1.4.3 인데 이 값이 1.3.10 에 멈춰 있어 팝업이 안 떴음).
@@ -541,16 +592,37 @@ setInterval(upd,1000);upd();
 // 폰트 로드 완료 후 한 번 더 실제 너비로 재보정(초기 반짝임/재조정 방지)
 if(document.fonts && document.fonts.ready) document.fonts.ready.then(syncWindowWidth);
 
-// 자동 시작 — OS 미등록 시 자동으로 등록 후 켜짐 표시
-invoke('get_autostart').then(on=>{
-  const tog=document.getElementById('tog-auto');
-  if(on){
-    tog.classList.remove('off');
-  } else {
-    invoke('set_autostart',{enabled:true});
-    tog.classList.remove('off');
+// ── 시작 시 실행 (1.4.6-1, PND-0490) ──
+// 새로 설치한 사람만 처음 한 번 켜 주고, 그 뒤엔 사용자가 끈 것을 지킨다(예전엔 켤 때마다 다시 켰다).
+// 저장된 것이 하나라도 있으면 이미 쓰던 사람 — 꺼져 있으면 사용자가 끈 것으로 본다.
+// ⚠ 이 판정은 아래쪽 복원 코드가 저장소에 무언가 쓰기 전에(지금 이 자리에서) 해야 한다.
+// 'first' = 처음 한 번 켜 주기가 아직 안 끝남(본체가 답을 못 했으면 다음 시작 때 마저 한다) / 'done' = 끝남
+const LS_AUTOSTART='kclock.autostart.v1';
+let autoFirst=false, autoSeq=0;
+try{
+  let st=localStorage.getItem(LS_AUTOSTART);
+  if(st===null){ st=localStorage.length ? 'done' : 'first'; localStorage.setItem(LS_AUTOSTART,st); }
+  autoFirst=(st==='first');
+}catch(e){}
+// 스위치는 늘 윈도우에 실제로 등록된 상태를 다시 읽어 그린다. 읽는 사이에 스위치를 눌렀으면 그 읽기는 버린다.
+async function showAutostart(){
+  const n=++autoSeq;
+  try{
+    const on=!!(await invoke('get_autostart'));
+    if(n===autoSeq) document.getElementById('tog-auto').classList.toggle('off',!on);
+  }catch(e){}
+}
+(async()=>{
+  if(autoFirst){
+    try{
+      let on=await invoke('get_autostart');
+      // 기다리는 사이 사용자가 스위치를 눌렀으면 autoFirst 가 꺼져 있다 → 건드리지 않는다
+      if(autoFirst && !on){ await invoke('set_autostart',{enabled:true}); on=await invoke('get_autostart'); }
+      if(on) lsSet(LS_AUTOSTART,'done');
+    }catch(e){}
   }
-});
+  showAutostart();
+})();
 
 function toggleSec(){
   const tog=document.getElementById('tog-sec');
@@ -612,7 +684,11 @@ async function toggleAutostart(){
   const tog=document.getElementById('tog-auto');
   tog.classList.toggle('off');
   const on=!tog.classList.contains('off');
-  await invoke('set_autostart',{enabled:on});
+  autoFirst=false;
+  const n=++autoSeq;
+  lsSet(LS_AUTOSTART,'done');
+  try{ await invoke('set_autostart',{enabled:on}); }catch(e){}
+  if(n===autoSeq) showAutostart();   // 연달아 눌렀으면 마지막 것만 다시 읽는다
 }
 
 function toggleAlwaysOnTop(){
@@ -627,11 +703,11 @@ function toggleAlwaysOnTop(){
 // 2026-08-02: set_always_on_top(true)만 반복 호출하는 건 이미 topmost 상태일 때 tao 내부에서
 // 완전히 무시됨(상태가 안 바뀌면 SetWindowPos 자체를 안 부름) — 그래서 간격을 아무리 줄여도
 // 다른 항상위 창에 밀리면 다시 안 올라왔음. false→true로 강제 토글하는 refresh_always_on_top으로 교체.
+// 2026-12-24(1.4.6-1): 앞 부탁의 답을 기다리는 문지기(위 makeGate)로 부른다 — 본체가 막혀도 밀린 부탁이 안 쌓인다.
 setInterval(()=>{
   const tog=document.getElementById('tog-pin');
-  if(tog && !tog.classList.contains('off')){
-    invoke('refresh_always_on_top');
-  }
+  if(tog && !tog.classList.contains('off')) pinGate.send();
+  sendBrightness();
 },500);
 
 function openPanel(name){
@@ -639,6 +715,7 @@ function openPanel(name){
   hideMenu();
   document.querySelectorAll('.panel').forEach(p=>p.classList.remove('open'));
   document.getElementById('panel-'+name).classList.add('open');
+  if(name==='settings') showAutostart();   // 작업 관리자에서 바꿨을 수도 있으니 열 때마다 실제 상태로
   setTimeout(syncWindowWidth,10);
 }
 function closePanel(){
@@ -864,7 +941,7 @@ function applyColors(fade){
   const hex=lvl.toString(16).padStart(2,'0');
   const c='#'+hex+hex+hex;
   // About 창 다크/라이트 자동전환용으로 Rust 쪽에 "지금 보이는" 시계 밝기를 넘긴다(실패해도 무해).
-  if (window.__TAURI__) window.__TAURI__.core.invoke('set_brightness', { value: lvl }).catch(()=>{});
+  brightWant=lvl; sendBrightness();
   document.getElementById('seg-wrap').querySelectorAll('.seg,.dot').forEach(s=>s.style.background=c);
   txtClock.style.color=c;
   const pc=effectivePanelColor();

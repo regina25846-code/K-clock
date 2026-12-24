@@ -5,7 +5,6 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     Emitter, Manager,
 };
-#[cfg(any(windows, test))]
 mod autostart_state;
 mod window_math;
 
@@ -485,6 +484,21 @@ fn resize_keep_center(window: tauri::Window, width: f64, height: f64) {
 fn set_autostart(app: tauri::AppHandle, enabled: bool) {
     let mgr = app.autolaunch();
     if enabled { let _ = mgr.enable(); } else { let _ = mgr.disable(); }
+    #[cfg(windows)]
+    autostart_state::flush();
+}
+
+// 사용자가 고른 자동 시작 뜻을 앱 설정 폴더의 작은 파일에 바로 적고 읽는다(PND-0500, 이유는 autostart_state.rs).
+#[tauri::command]
+fn set_autostart_wish(app: tauri::AppHandle, on: bool) -> Result<(), String> {
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    autostart_state::save_wish(&dir, on).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_autostart_wish(app: tauri::AppHandle) -> Result<Option<&'static str>, String> {
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    autostart_state::load_wish(&dir).map_err(|e| e.to_string())
 }
 
 // "on" 켜짐 / "blocked" 사용자가 작업 관리자에서 끔 / "none" 등록이 없음. 못 읽으면 오류(화면은 아무것도 안 바꾼다).
@@ -679,6 +693,8 @@ fn main() {
             start_dragging,
             set_autostart,
             get_autostart_state,
+            set_autostart_wish,
+            get_autostart_wish,
             open_about,
             close_about,
             set_brightness,

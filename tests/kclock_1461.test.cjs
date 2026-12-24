@@ -230,7 +230,8 @@ function fakeBackend(init) {
   const TABLE = {
     '없음(예전 판에서 옴)': [null, { on: ['on', 'on', 0], blocked: ['blocked', 'off', 0], none: ['on', 'on', 1] }],
     '켬': ['on', { ...same('on'), none: ['on', 'on', 1] }],
-    '끔': ['off', { ...same('off'), none: ['none', 'off', 0] }],
+    // 끔 × on = 작업 관리자에서 다시 켠 것 → 뜻도 켬으로 바뀐다(PND-0500, 1.4.6 까지는 끔으로 남아 다시 깔면 꺼졌다)
+    '끔': ['off', { ...same('off'), on: ['on', 'on', 0], none: ['none', 'off', 0] }],
   };
   for (const [name, [wish, row]] of Object.entries(TABLE)) {
     const seed = { alarms: '[]', ...(wish ? { [WISH]: wish } : {}) };
@@ -285,7 +286,7 @@ function fakeBackend(init) {
     await pg.evaluate(() => FAKE.release()); await pg.clock.runFor(3000);
     r = await st(); ok(!r.top && !r.sw, '막힌 동안 핀을 끄면 풀린 뒤 창도 풀림', T(r));
     await pg.reload(); await pg.clock.runFor(3000);
-    r = await st(); console.log(`참고 핀을 끈 채 껐다 켠 뒤: 스위치 ${r.sw ? '켜짐' : '꺼짐'} (핀 상태는 어느 판도 저장하지 않고, 창은 늘 항상 위로 만들어진다)`);
+    r = await st(); console.log(`참고 핀을 끈 채 껐다 켠 뒤: 스위치 ${r.sw ? '켜짐' : '꺼짐'} (창은 늘 항상 위로 만들어진다. 1.4.6 까지는 핀 상태를 저장하지 않아 켜짐, 그 뒤는 꺼짐 — kclock_147.test.cjs)`);
     await cx.close();
   }
   { // 화면의 모든 본체 호출 × 본체 인자 이름

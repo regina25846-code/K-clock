@@ -599,7 +599,14 @@ if(document.fonts && document.fonts.ready) document.fonts.ready.then(syncWindowW
 //   뜻이 아직 없는 사람(새로 설치·예전 판에서 올라옴)은 이때 처음 한 번 켜진다.
 //   그 밖엔 등록을 건드리지 않는다. 못 읽거나 답이 없으면 아무것도 안 바꾸고 다음에 켤 때 다시 본다.
 const LS_AUTOSTART='kclock.autostart.v1';
-let autoTouched=false, autoSeq=0;
+// 뜻은 본체가 작은 파일에도 바로 적는다(PND-0500) — 화면 저장소는 디스크에 몇 초 늦게 써져서, 끄자마자 PC 가 꺼지면
+//   옛 뜻(켬)만 남고 다음에 켤 때 되살려 버렸다. 읽을 땐 파일이 먼저, 파일이 아직 없으면 화면 저장소.
+let autoTouched=false, autoSeq=0, autoWish=null;
+function saveWish(on){
+  autoWish=on?'on':'off';
+  lsSet(LS_AUTOSTART, autoWish);
+  invoke('set_autostart_wish',{on:on}).catch(()=>{});
+}
 async function readAutostart(){
   const s=await invoke('get_autostart_state');
   if(s!=='on' && s!=='blocked' && s!=='none') throw new Error('autostart_state');
@@ -610,16 +617,26 @@ async function showAutostart(){
   const n=++autoSeq;
   try{
     const on=(await readAutostart())==='on';
-    if(n===autoSeq) document.getElementById('tog-auto').classList.toggle('off',!on);
+    if(n!==autoSeq) return;
+    document.getElementById('tog-auto').classList.toggle('off',!on);
+    // 끈 뜻인데 켜져 있으면 작업 관리자에서 다시 켠 것 → 뜻도 켬으로(안 그러면 다시 깔았을 때 꺼진 채 남는다).
+    // 이번에 앱 스위치를 누른 사람은 그 뜻을 그대로 둔다.
+    if(on && autoWish==='off' && !autoTouched) saveWish(true);
   }catch(e){}
 }
 (async()=>{
   try{
-    const wish=localStorage.getItem(LS_AUTOSTART);   // 저장소를 못 읽으면 여기서 멈춘다(뜻을 모르고 켜지 않게)
+    let wish=localStorage.getItem(LS_AUTOSTART);   // 저장소나 파일을 못 읽으면 여기서 멈춘다(뜻을 모르고 켜지 않게)
+    const filed=await invoke('get_autostart_wish');
+    if(filed==='on' || filed==='off') wish=filed;
+    if(!autoTouched){
+      if(wish===filed && wish!==null) lsSet(LS_AUTOSTART, wish);
+      autoWish=wish;
+    }
     let st=await readAutostart();
     // 기다리는 사이 사용자가 스위치를 눌렀으면(autoTouched) 그 뜻이 이긴다 → 건드리지 않는다
     if(st==='none' && wish!=='off' && !autoTouched){ await invoke('set_autostart',{enabled:true}); st=await readAutostart(); }
-    if(wish!=='on' && wish!=='off' && st!=='none' && !autoTouched) lsSet(LS_AUTOSTART, st==='on'?'on':'off');
+    if(wish!=='on' && wish!=='off' && st!=='none' && !autoTouched) saveWish(st==='on');
   }catch(e){}
   showAutostart();
 })();
@@ -686,7 +703,7 @@ async function toggleAutostart(){
   const on=!tog.classList.contains('off');
   autoTouched=true;
   const n=++autoSeq;
-  lsSet(LS_AUTOSTART, on?'on':'off');   // 사용자가 고른 뜻
+  saveWish(on);   // 사용자가 고른 뜻 — 등록을 바꾸기 전에 먼저 적는다
   try{ await invoke('set_autostart',{enabled:on}); }catch(e){}
   if(n===autoSeq) showAutostart();   // 연달아 눌렀으면 마지막 것만 다시 읽는다
 }
@@ -695,6 +712,7 @@ function toggleAlwaysOnTop(){
   const tog=document.getElementById('tog-pin');
   tog.classList.toggle('off');
   const on=!tog.classList.contains('off');
+  lsSet(LS_PIN, on?'1':'0');
   invoke('set_always_on_top',{onTop:on});   // 타우리는 본체의 on_top 을 onTop 으로 찾는다(on_top 으로 넘기면 오류로 끝남)
 }
 
@@ -740,7 +758,7 @@ function showInfo(){
 // panelOpacity/panelColor와 똑같이 localStorage에 개별 키로 저장한다.
 // 키 이름은 기존 키(alarms/cdPresets/panelColor/panelOpacity/kclock.updateNotice.lastSeen)와
 // 겹치지 않게 clock* 접두어를 쓴다.
-const LS_SIZE='clockSize', LS_BRIGHT='clockBrightness', LS_STYLE='clockStyle', LS_SEC='clockShowSec', LS_TZ='clockTz';
+const LS_SIZE='clockSize', LS_BRIGHT='clockBrightness', LS_STYLE='clockStyle', LS_SEC='clockShowSec', LS_TZ='clockTz', LS_PIN='clockPin';
 const DEF_STYLE="'KoPubWorld Dotum Bold',sans-serif", DEF_STYLE_LABEL='KoPubWorld Bold';
 const DEF_SIZE=70, DEF_BRIGHT=220;
 // localStorage는 브라우저 설정/프로필 손상 등으로 예외를 던질 수 있어 항상 감싼다
@@ -1931,6 +1949,12 @@ const LS_AUTO_DEFAULTS='kclock.autoDefaults.v1';
 // TZ_OPTIONS가 const라 선언 전에는 참조할 수 없고(TDZ), 시간대 드롭다운 항목도 이 시점엔 이미
 // 만들어져 있어서 밝기 적용(.cdd-item 색상 일괄 지정)이 새 항목까지 함께 먹기 때문.
 function restoreClockSettings(){
+  // ⓪ 항상 위 — 창은 늘 항상 위로 만들어지므로, 꺼 둔 사람만 푼다(저장값이 없으면 켜짐 그대로)
+  if(lsGet(LS_PIN)==='0'){
+    document.getElementById('tog-pin').classList.add('off');
+    invoke('set_always_on_top',{onTop:false}).catch(()=>{});
+  }
+
   // ① 초 표시 — 창 너비/높이를 재기 전에 확정돼야 시작 크기가 어긋나지 않는다
   const savedSec=lsGet(LS_SEC);
   showSec=(savedSec===null) ? true : (savedSec==='1');

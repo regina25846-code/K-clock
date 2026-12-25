@@ -1,11 +1,11 @@
 {
-  "version": "1.4.6",
-  "notes": "K-Clock v1.4.6",
-  "pub_date": "2026-12-24T15:00:29Z",
+  "version": "1.4.7",
+  "notes": "K-Clock v1.4.7",
+  "pub_date": "2026-12-25T03:10:42Z",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRckNMUnNaa1ZseUVTNExvS2NrZmxnN2o0R3V5RmZnWmcyVzNsVHplOHB4YnNDMjA2bmpTNEs1dTlCREpEdWdoMzlZV3JkNzljYmVXNkV6ZEtEWG1kQUxZV2pTRkNSRFFnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTI0NDI4CWZpbGU6Sy1DbG9ja18xLjQuNl94NjQtc2V0dXAuZXhlCkg3a3I2OG01blJqUkMzZHYwQS9NSW5BTHBmWHVJZHY3amdZR09uNzBWNUxpRTllZlZvcFFSbXRyN0Vzd3QvSzZQaURQcmJFb0Flc3BsZG9DczFrSUNRPT0K",
-      "url": "https://github.com/regina25846-code/K-clock/releases/download/v1.4.6/K-Clock_1.4.6_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRckNMUnNaa1ZseUFpR1dWUXN4ZWtyZFY4WUVDMFV4Njc3MnR3YzZ1Sit0SE9KbXlHanRlWWhkMWpGZDlsN0dMZHNQT3JSeEFhUTAwczREcFpHMTZzUXpBVG92NXBxd1FnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTY4MjQyCWZpbGU6Sy1DbG9ja18xLjQuN194NjQtc2V0dXAuZXhlCmJEcDhwVlFyUG5ZVnBYK25nTVlZejJISGZjVUk0MXZGYWgyYnlTMERuWkNRYXY5YjhLUkVRK1hyTzhvdXd0YURranF2YnBoU01HMHY5VWxadDliR0J3PT0K",
+      "url": "https://github.com/regina25846-code/K-clock/releases/download/v1.4.7/K-Clock_1.4.7_x64-setup.exe"
     }
   }
 }
